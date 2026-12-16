@@ -1,335 +1,355 @@
+#!/usr/bin/env python3
 """
-Python for Network Engineers - Chapter 16: Error Handling
-Sections 16.9 to 16.18 (all examples in one file)
+NAPALM multi-vendor automation: Huawei VRP, Juniper Junos, Cisco IOS-XR,
+Cisco NX-OS (and optionally Cisco IOS XE).
 
-Install dependencies:
-    pip install netmiko ncclient requests
+The connection logic is the one that worked for the Nexus switch, now applied
+to every device:
+    1. Check which TCP ports are open on the device.
+    2. Try each NAPALM driver listed for it, in order, if its port is open.
+    3. Fall back to plain Netmiko (SSH) if NAPALM cannot connect.
+    4. Print a clear error for every method that fails, then continue with
+       the next device.
 
-Edit the DEVICE / URL values below before running the real examples.
-Each section is a function, so you can run just one from the bottom of the file.
+Install:
+    pip install napalm
+    pip install napalm-huawei-vrp     # optional; community driver for Huawei VRP
+                                      # (if missing, Netmiko is used for Huawei)
+
+Device prerequisites:
+    Junos   : set system services netconf ssh
+    IOS-XR  : xml agent tty   (driver "iosxr", port 57777)
+              or netconf-yang agent ssh (driver "iosxr_netconf", port 830)
+    NX-OS   : SSH (default) for "nxos_ssh"; feature nxapi for "nxos"
+    Huawei  : stelnet server enable + SSH user with privilege 15
+    IOS XE  : SSH + local user with privilege 15
+
+Usage:
+    python3 napalm_multivendor_v2.py             # dry run (diff only)
+    python3 napalm_multivendor_v2.py --commit    # apply candidate configs
 """
 
-import logging
-import time
-from functools import wraps
+import argparse
+import socket
+import traceback
+from pprint import pprint
 
-# Third-party libraries are imported safely: if one is missing, only the
-# examples that need it are skipped, with a message telling you what to install.
-try:
-    import requests
-    HAS_REQUESTS = True
-except ImportError:
-    requests = None
-    HAS_REQUESTS = False
+from napalm import get_network_driver
 
-try:
-    from ncclient import manager
-    from ncclient.operations import RPCError
-    HAS_NCCLIENT = True
-except ImportError:
-    manager = None
-    HAS_NCCLIENT = False
+# ---------------------------------------------------------------------------
+# Inventory - change IPs / credentials to match your lab
+#
+#   methods      : NAPALM drivers to try in order -> (driver, tcp_port, optional_args)
+#   config_key   : which CANDIDATE_CONFIG snippet to use
+#   netmiko_type : Netmiko device_type used as the last-resort fallback
+#   commands     : raw CLI commands to run and print
+#   ssh_port     : port checked before the Netmiko fallback
+#   enabled      : set False to skip a device
+# ---------------------------------------------------------------------------
+DEVICES = [
+    {
+        "name": "huawei-1",
+        "hostname": "192.168.74.215",
+        "username": "admin",
+        "password": "Test@123",
+        "enabled": True,
+        "config_key": "huawei_vrp",
+        "netmiko_type": "huawei",
+        "ssh_port": 22,
+        "commands": ["display version", "display ip interface brief"],
+        "methods": [
+            ("huawei_vrp", 22, {}),
+        ],
+    },
+    {
+        "name": "nxos-1",
+        "hostname": "192.168.74.216",
+        "username": "admin",
+        "password": "Test@123",
+        "enabled": True,
+        "config_key": "nxos",
+        "netmiko_type": "cisco_nxos",
+        "ssh_port": 22,
+        "commands": ["show version", "show ip interface brief"],
+        "methods": [
+            ("nxos_ssh", 22, {"port": 22}),
+            ("nxos", 443, {"port": 443, "nxos_protocol": "https", "verify": False}),
+        ],
+    },
+    {
+        "name": "junos-1",
+        "hostname": "192.168.100.52",
+        "username": "admin",
+        "password": "admin123",
+        "enabled": True,
+        "config_key": "junos",
+        "netmiko_type": "juniper_junos",
+        "ssh_port": 22,
+        "commands": ["show version", "show interfaces terse"],
+        "methods": [
+            ("junos", 830, {"port": 830}),
+        ],
+    },
+    {
+        "name": "iosxr-1",
+        "hostname": "192.168.100.53",
+        "username": "admin",
+        "password": "admin123",
+        "enabled": True,
+        "config_key": "iosxr",
+        "netmiko_type": "cisco_xr",
+        "ssh_port": 22,
+        "commands": ["show version", "show ipv4 interface brief"],
+        "methods": [
+            ("iosxr", 57777, {"port": 57777}),
+            ("iosxr_netconf", 830, {"port": 830}),
+        ],
+    },
+    {
+        "name": "iosxe-1",
+        "hostname": "192.168.74.217",           # placeholder - change to your router IP
+        "username": "admin",
+        "password": "Test@123",
+        "enabled": True,
+        "config_key": "ios",
+        "netmiko_type": "cisco_ios",
+        "ssh_port": 22,
+        "commands": ["show version", "show ip interface brief"],
+        "methods": [
+            ("ios", 22, {}),
+        ],
+    },
+]
 
-    class RPCError(Exception):
-        """Placeholder so the except clauses still work without ncclient."""
+# ---------------------------------------------------------------------------
+# Vendor-specific candidate configs (loopback example)
+# ---------------------------------------------------------------------------
+CANDIDATE_CONFIG = {
+    "huawei_vrp": """interface LoopBack10
+ description TEST
+ ip address 10.10.10.1 255.255.255.0
+""",
+    # Junos: "set" style lines are merged with load_merge_candidate
+    "junos": """set interfaces lo0 unit 10 description TEST
+set interfaces lo0 unit 10 family inet address 10.10.10.1/24
+""",
+    "iosxr": """interface Loopback10
+ description TEST
+ ipv4 address 10.10.10.1 255.255.255.0
+""",
+    "nxos": """interface loopback10
+  description TEST
+  ip address 10.10.10.1/24
+""",
+    "ios": """interface Loopback10
+ description TEST
+ ip address 10.10.10.1 255.255.255.0
+""",
+}
 
-try:
+GETTERS = ["get_facts", "get_interfaces", "get_interfaces_ip"]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def banner(text):
+    print("=" * 70)
+    print(text)
+    print("=" * 70)
+
+
+def port_open(host, port, timeout=5):
+    """Return True if a TCP connection to host:port succeeds."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def get_safely(device, getter, name):
+    """Call a NAPALM getter; one unsupported getter must not stop the script."""
+    print(f"\n--- {name}: {getter}() ---")
+    try:
+        pprint(getattr(device, getter)())
+    except Exception as exc:
+        print(f"Not available: {exc}")
+
+
+def backup_config(device, name):
+    """Save running config to <name>_backup.cfg"""
+    try:
+        running = device.get_config()["running"]
+        filename = f"{name}_backup.cfg"
+        with open(filename, "w") as f:
+            f.write(running)
+        print(f"\n[{name}] running config saved to {filename}")
+    except Exception as exc:
+        print(f"\n[{name}] Backup not available: {exc}")
+
+
+def push_config(device, name, config_key, commit=False):
+    """Merge candidate -> diff -> (optionally) commit, rollback on error."""
+    print(f"\n--- {name}: CONFIG PUSH ---")
+    try:
+        device.load_merge_candidate(config=CANDIDATE_CONFIG[config_key])
+        diff = device.compare_config()
+    except Exception as exc:
+        print(f"[{name}] Could not load candidate config: {exc}")
+        return
+
+    if not diff:
+        print(f"[{name}] No changes required.")
+        device.discard_config()
+        return
+
+    print(f"[{name}] Config diff:\n{diff}")
+
+    if not commit:
+        print(f"[{name}] Dry run - discarding candidate (use --commit to apply).")
+        device.discard_config()
+        return
+
+    try:
+        device.commit_config()
+        print(f"[{name}] Commit OK.")
+    except Exception as exc:
+        print(f"[{name}] Commit failed: {exc} -> rolling back")
+        device.rollback()
+
+
+# ---------------------------------------------------------------------------
+# Connection methods
+# ---------------------------------------------------------------------------
+def run_napalm(dev, driver_name, optional_args, commit):
+    """Connect with one NAPALM driver and collect data. Returns True on success."""
+    name = dev["name"]
+    driver = get_network_driver(driver_name)        # may raise ModuleImportError
+    device = driver(
+        hostname=dev["hostname"],
+        username=dev["username"],
+        password=dev["password"],
+        timeout=60,
+        optional_args=optional_args,
+    )
+
+    try:
+        print(f"Connecting with NAPALM driver '{driver_name}' ...")
+        device.open()
+        print("Connected (NAPALM).")
+
+        # 1) Raw CLI output: exactly what you see on the device
+        output = device.cli(dev["commands"])
+        for cmd in dev["commands"]:
+            print(f"\n--- {name}: {cmd} ---")
+            print(output[cmd])
+
+        # 2) Structured data
+        for getter in GETTERS:
+            get_safely(device, getter, name)
+
+        # 3) Backup and config push
+        backup_config(device, name)
+        push_config(device, name, dev["config_key"], commit=commit)
+        return True
+    finally:
+        try:
+            device.close()
+        except Exception:
+            pass
+
+
+def run_netmiko(dev):
+    """Last resort: plain SSH with Netmiko (installed together with NAPALM)."""
     from netmiko import ConnectHandler
+
+    name = dev["name"]
+    print(f"Connecting with Netmiko ({dev['netmiko_type']}) ...")
+    conn = ConnectHandler(
+        device_type=dev["netmiko_type"],
+        host=dev["hostname"],
+        username=dev["username"],
+        password=dev["password"],
+        timeout=60,
+    )
     try:
-        from netmiko.exceptions import (
-            NetmikoAuthenticationException as NetMikoAuthenticationException,
-            NetmikoTimeoutException as NetMikoTimeoutException,
-        )
-    except ImportError:  # older Netmiko versions
-        from netmiko.ssh_exception import (
-            NetMikoAuthenticationException,
-            NetMikoTimeoutException,
-        )
-    from paramiko.ssh_exception import SSHException
-    HAS_NETMIKO = True
-except ImportError:
-    ConnectHandler = None
-    HAS_NETMIKO = False
-
-    class NetMikoTimeoutException(Exception):
-        """Placeholder so the except clauses still work without netmiko."""
-
-    class NetMikoAuthenticationException(Exception):
-        """Placeholder so the except clauses still work without netmiko."""
-
-    class SSHException(Exception):
-        """Placeholder so the except clauses still work without netmiko."""
-
-
-def _need(available, package):
-    """Return True if the library is installed, else print how to install it."""
-    if not available:
-        print(f"Skipped: '{package}' is not installed. Run: pip install {package}")
-    return available
-
-# ---------------------------------------------------------------------------
-# Shared settings (change these)
-# ---------------------------------------------------------------------------
-DEVICE = {
-    "device_type": "huawei_vrpv8",
-    "host": "192.168.74.215",  # Ethernet1/0/0 management IP (1.11.11.22 is the LoopBack0 IP)
-    "port": 22,
-    "username": "ovi123",
-    "password": "Test@123",
-    "conn_timeout": 60,
-}
-
-RESTCONF_URL = "https://10.1.1.1/restconf/data/ietf-interfaces:interfaces"
-RESTCONF_AUTH = ("admin", "admin123")
-RESTCONF_HEADERS = {"Accept": "application/yang-data+json"}
-
-NETCONF_PARAMS = {
-    "host": "192.168.74.215",  # Ethernet1/0/0 management IP
-    "port": 830,
-    "username": "ovi123",  # needs "snetconf" service-type on the device (see notes)
-    "password": "Test@123",
-    "hostkey_verify": False,
-    "device_params": {"name": "huawei"},  # Huawei VRP NETCONF handler
-    "look_for_keys": False,
-    "allow_agent": False,
-    "timeout": 30,
-}
-
-
-# ---------------------------------------------------------------------------
-# 16.9 - Netmiko Error Handling
-# ---------------------------------------------------------------------------
-def netmiko_error_handling():
-    if not _need(HAS_NETMIKO, "netmiko"):
-        return
-    try:
-        conn = ConnectHandler(**DEVICE)
-        print(conn.send_command("display version"))
+        print("Connected (Netmiko fallback, read-only).")
+        for cmd in dev["commands"]:
+            print(f"\n--- {name}: {cmd} ---")
+            print(conn.send_command(cmd))
+        return True
+    finally:
         conn.disconnect()
-    except NetMikoTimeoutException:
-        print("Timeout: Device unreachable")
-    except NetMikoAuthenticationException:
-        print("Authentication failed")
-    except SSHException as e:
-        # General SSH failure or algorithm mismatch
-        print(f"SSH error: {e}")
-    except Exception as e:
-        print(f"General error: {e}")
 
 
 # ---------------------------------------------------------------------------
-# 16.10 - RESTCONF Error Handling
+# Per-device logic
 # ---------------------------------------------------------------------------
-def restconf_error_handling(url=RESTCONF_URL):
-    if not _need(HAS_REQUESTS, "requests"):
-        return
-    try:
-        r = requests.get(
-            url,
-            auth=RESTCONF_AUTH,
-            headers=RESTCONF_HEADERS,
-            verify=False,  # lab only; use valid certificates in production
-            timeout=5,
-        )
-        r.raise_for_status()  # raises HTTPError for 401, 404, 500, etc.
-        print(r.json())
-    except requests.exceptions.Timeout:
-        print("RESTCONF server timeout")
-    except requests.exceptions.SSLError as e:
-        print("SSL certificate error:", e)
-    except requests.exceptions.InvalidURL as e:
-        print("Invalid URL:", e)
-    except requests.exceptions.HTTPError as e:
-        if e.response is not None and e.response.status_code == 401:
-            print("Unauthorized (401): check username/password")
-        else:
-            print("HTTP error:", e)
-    except requests.exceptions.ConnectionError:
-        print("Connection failed")
+def process_device(dev, commit):
+    name = dev["name"]
+    banner(f"{name} ({dev['hostname']})")
 
+    # Step 1: which ports answer?
+    ports_to_check = {p for _, p, _ in dev["methods"]} | {dev["ssh_port"]}
+    open_ports = {}
+    for port in sorted(ports_to_check):
+        open_ports[port] = port_open(dev["hostname"], port)
+        state = "OPEN" if open_ports[port] else "closed / unreachable"
+        print(f"TCP {port}: {state}")
+    print()
 
-# ---------------------------------------------------------------------------
-# 16.11 - NETCONF Error Handling
-# ---------------------------------------------------------------------------
-def netconf_error_handling():
-    if not _need(HAS_NCCLIENT, "ncclient"):
-        return
-    try:
-        with manager.connect(**NETCONF_PARAMS) as conn:
-            result = conn.get_config(source="running")
-            print(result.xml[:500])
-    except RPCError as e:
-        print("NETCONF RPC error:", e)
-    except Exception as e:
-        print("General NETCONF error:", e)
-
-
-# ---------------------------------------------------------------------------
-# 16.13 - Logging Errors to a File
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    filename="error.log",
-    level=logging.ERROR,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
-
-
-def logging_errors():
-    try:
-        10 / 0
-    except Exception as e:
-        logging.error(f"Error: {e}")
-        print("Error written to error.log")
-
-
-# ---------------------------------------------------------------------------
-# 16.14 - Raising Your Own Error
-# ---------------------------------------------------------------------------
-def check_ip(ip):
-    if not ip.startswith("10."):
-        raise ValueError("Invalid IP range")
-    return True
-
-
-def raise_own_error():
-    try:
-        check_ip("172.16.1.1")
-    except ValueError as e:
-        print("Caught:", e)
-
-
-# ---------------------------------------------------------------------------
-# 16.15 - Retry Logic
-# ---------------------------------------------------------------------------
-def retry(func, attempts=3, delay=2):
-    """Call func() up to `attempts` times, waiting `delay` seconds between tries."""
-    for i in range(1, attempts + 1):
-        try:
-            return func()
-        except Exception as e:
-            print(f"Attempt {i}/{attempts} failed: {e}")
-            time.sleep(delay)
-    print("Failed after retries")
-    return None
-
-
-def retry_decorator(attempts=3, delay=2):
-    """Same idea as a decorator, so you can wrap any function once."""
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            for i in range(1, attempts + 1):
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:
-                    print(f"{func.__name__}: attempt {i}/{attempts} failed: {e}")
-                    time.sleep(delay)
-            print(f"{func.__name__}: failed after retries")
-            return None
-        return wrapper
-    return decorator
-
-
-@retry_decorator(attempts=3, delay=2)
-def get_version():
-    with ConnectHandler(**DEVICE) as conn:
-        return conn.send_command("display version")
-
-
-def retry_demo():
-    if not _need(HAS_NETMIKO, "netmiko"):
+    if not any(open_ports.values()):
+        print(f"[{name}] No management port answers. Check the IP address, ping, "
+              "VM network mode and the device's management interface/route.\n")
         return
 
-    def run_show_version():
-        with ConnectHandler(**DEVICE) as conn:
-            return conn.send_command("display version")
-
-    print(retry(run_show_version, attempts=3))
-    print(get_version())
-
-
-# ---------------------------------------------------------------------------
-# 16.16 - Network Example: Retry SSH Until Device Reboots
-# ---------------------------------------------------------------------------
-def retry_ssh_until_reboot(max_tries=5, wait=10):
-    if not _need(HAS_NETMIKO, "netmiko"):
-        return None
-    conn = None
-    for attempt in range(1, max_tries + 1):
+    # Step 2: NAPALM drivers in order
+    for driver_name, port, optional_args in dev["methods"]:
+        if not open_ports.get(port):
+            print(f"Skipping '{driver_name}': TCP {port} is not open.\n")
+            continue
         try:
-            conn = ConnectHandler(**DEVICE)
-            print("Device is back online")
-            break
-        except (NetMikoTimeoutException, SSHException, OSError):
-            print(f"Attempt {attempt}/{max_tries}: retrying in {wait} seconds...")
-            time.sleep(wait)
-    else:
-        print("Device did not come back in time")
-        return None
-    return conn
+            if run_napalm(dev, driver_name, optional_args, commit):
+                return
+        except Exception as exc:
+            if "Cannot import" in str(exc):
+                print(f"Driver '{driver_name}' is not installed "
+                      f"(pip install napalm-{driver_name.replace('_', '-')}).\n")
+            else:
+                print(f"\n'{driver_name}' failed:")
+                traceback.print_exc()
+                print()
 
-
-# ---------------------------------------------------------------------------
-# 16.18 - Best Practices (all combined)
-#   - catch specific exceptions
-#   - try/except around network calls
-#   - log errors to a file
-#   - retry transient failures
-#   - one bad device never crashes the whole script
-#   - finally block closes sessions
-# ---------------------------------------------------------------------------
-def best_practice_run(devices, command="display version", retries=2):
-    if not _need(HAS_NETMIKO, "netmiko"):
-        return {}
-    results = {}
-
-    for dev in devices:
-        host = dev["host"]
-        conn = None
+    # Step 3: Netmiko fallback
+    if open_ports.get(dev["ssh_port"]):
         try:
-            for attempt in range(1, retries + 1):
-                try:
-                    conn = ConnectHandler(**dev)
-                    break
-                except NetMikoTimeoutException:
-                    logging.error(f"{host}: timeout (attempt {attempt})")
-                    time.sleep(3)
-            if conn is None:
-                results[host] = "FAILED: unreachable"
-                continue
+            if run_netmiko(dev):
+                return
+        except Exception:
+            print(f"\nNetmiko failed for {name}:")
+            traceback.print_exc()
 
-            results[host] = conn.send_command(command)
+    print(f"\n[{name}] All methods failed. Read the errors above "
+          "(login failure, timeout, algorithm mismatch).\n")
 
-        except NetMikoAuthenticationException:
-            logging.error(f"{host}: authentication failed")
-            results[host] = "FAILED: authentication"
-        except SSHException as e:
-            logging.error(f"{host}: SSH error: {e}")
-            results[host] = "FAILED: ssh"
-        except Exception as e:
-            logging.error(f"{host}: unexpected error: {e}")
-            results[host] = f"FAILED: {e}"
-        finally:
-            if conn is not None:
-                conn.disconnect()  # always close the session
 
-    return results
+def main(commit=False):
+    for dev in DEVICES:
+        if not dev.get("enabled", True):
+            print(f"\n[{dev['name']}] disabled in inventory - skipping.")
+            continue
+        print()
+        try:
+            process_device(dev, commit)
+        except Exception:
+            print(f"[{dev['name']}] Unexpected error:")
+            traceback.print_exc()
 
 
 if __name__ == "__main__":
-    # Safe demos that need no network device:
-    logging_errors()
-    raise_own_error()
-
-    # Tests against your device (1.11.11.22):
-    print("\n--- Netmiko (SSH) test ---")
-    netmiko_error_handling()
-
-    print("\n--- NETCONF test ---")
-    netconf_error_handling()
-
-    # Uncomment the others if you want to test them too:
-    # restconf_error_handling()
-    # retry_demo()
-    # retry_ssh_until_reboot()
-    # print(best_practice_run([DEVICE, {**DEVICE, "host": "10.1.1.2"}]))
+    parser = argparse.ArgumentParser(description="NAPALM multi-vendor automation")
+    parser.add_argument("--commit", action="store_true",
+                        help="apply candidate configs instead of a dry run")
+    args = parser.parse_args()
+    main(commit=args.commit)
